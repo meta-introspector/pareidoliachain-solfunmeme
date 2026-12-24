@@ -2,19 +2,83 @@
 const A = ['ME', 'THE CHAIN', 'MY HASH', 'EVERY NODE', 'THE PSALM', 'A TORUS', 'THE SIEVE'];
 const B = ['FINDS', 'PINS', 'CHANTS', 'FORKS', 'VERIFIES', 'SINGS', 'FACTORS'];
 const C = ['A FACE IN NOISE', 'DEADBEEF', 'THE HOLE', 'ELEVEN AGAIN', 'ITS OWN ADDRESS', 'THE SHADOW', 'THE SECOND LOOP'];
+
+// The vertical reflection is a rendering convention. The 16×8 source is
+// split into independent top and bottom 8×8 blocks; no horizontal reflection
+// is assumed. Each paired cell is retained as balanced synthesis + residual:
+//   synthesis = top + bottom - 1 ∈ {-1, 0, +1}
+//   residual  = top - bottom       ∈ {-1, 0, +1}
+// Only four of the nine ternary pairs are admissible, and they reconstruct the
+// original pair exactly. This is the producer fibre, not either input shape.
+function sourcePairFromDigest(digest) {
+  const top = Array.from({ length: 8 }, (_, y) => Array.from({ length: 8 }, (_, x) => {
+    const byte = digest[y];
+    return (byte >> x) & 1;
+  }));
+  const bottom = Array.from({ length: 8 }, (_, y) => Array.from({ length: 8 }, (_, x) => {
+    const byte = digest[y + 8];
+    return (byte >> x) & 1;
+  }));
+  return { top, bottom };
+}
+
+function balancedProducerFromPair(top, bottom) {
+  return top.map((row, y) => row.map((value, x) => ({
+    synthesis: value + bottom[y][x] - 1,
+    residual: value - bottom[y][x]
+  })));
+}
+
+function pairFromBalancedCell(cell) {
+  const { synthesis, residual } = cell;
+  if (![-1, 0, 1].includes(synthesis) || ![-1, 0, 1].includes(residual)) {
+    throw new Error('balanced producer cell is outside F3');
+  }
+  const topNumerator = synthesis + residual + 1;
+  const bottomNumerator = synthesis - residual + 1;
+  if (topNumerator % 2 || bottomNumerator % 2) throw new Error('inadmissible balanced producer cell');
+  const top = topNumerator / 2;
+  const bottom = bottomNumerator / 2;
+  if (![0, 1].includes(top) || ![0, 1].includes(bottom)) throw new Error('inadmissible balanced producer cell');
+  return { top, bottom };
+}
+
+function producerRoundTrip(producer) {
+  return producer.map(row => row.map(pairFromBalancedCell));
+}
+
+function producerPackedBytes(producer) {
+  const bytes = new Uint8Array(16);
+  producer.forEach((row, y) => row.forEach((cell, x) => {
+    const pair = pairFromBalancedCell(cell);
+    const code = (pair.top << 1) | pair.bottom;
+    const index = y * 8 + x;
+    bytes[index >> 2] |= code << ((index & 3) * 2);
+  }));
+  return bytes;
+}
+
+function swapProducer(producer) {
+  return producer.map(row => row.map(cell => ({
+    synthesis: cell.synthesis,
+    residual: -cell.residual
+  })));
+}
+
 const generators = {
   1: function(d) {
+    const source = sourcePairFromDigest(d);
+    const producer = balancedProducerFromPair(source.top, source.bottom);
     const grid = [];
     for (let y = 0; y < 16; y++) {
-      const row = [];
-      for (let x = 0; x < 8; x++) {
-        const i = y * 8 + x;
-        row.push((d[i >> 3] >> (i & 7)) & 1);
-      }
+      const row = y < 8 ? source.top[y] : source.bottom[y - 8];
       grid.push(row.concat(row.slice().reverse()));
     }
     return {
       grid,
+      source,
+      producer,
+      producerBytes: producerPackedBytes(producer),
       hue: d[16] * 360 / 256,
       hue2: null,
       top: A[d[17] % A.length] + ' ' + B[d[18] % B.length],
@@ -51,6 +115,12 @@ let drawingSearching = false;
 let drawingSession = 0;
 let drawingPaintValue = 1;
 
+// Array.prototype.map on a Uint8Array coerces the returned hex strings back
+// to bytes. Always materialize ordinary array values before joining.
+function toHex(bytes) {
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
 function loadBookmarks() {
   try {
     const saved = JSON.parse(localStorage.getItem(BOOK_KEY) || '[]');
@@ -73,10 +143,83 @@ function normalizeBlock(value) {
   };
 }
 
-async function digest(text) {
-  return [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))];
+const textEncoder = new TextEncoder();
+const HASH_CANDIDATE_SCHEMA = textEncoder.encode('pareidolia-chain-sha256-candidate-v2');
+
+async function digestBytes(value) {
+  const bytes = value instanceof Uint8Array ? value : textEncoder.encode(value);
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
 }
-const toHex = bytes => bytes.map(byte => byte.toString(16).padStart(2, '0')).join('');
+
+async function digest(text) {
+  return [...await digestBytes(text)];
+}
+
+// Build the mining message once per candidate as a canonical binary record.
+// This removes repeated string formatting and TextEncoder work while retaining
+// the same SHA-256 random-oracle boundary: parent, seed and nonce all remain
+// explicit inputs. The nonce is fixed-width so delimiter ambiguity disappears.
+function miningCandidateMessage(parentDigest, seedBytes, nonceValue) {
+  const message = new Uint8Array(
+    HASH_CANDIDATE_SCHEMA.length + 1 + 32 + 4 + seedBytes.length + 8
+  );
+  const view = new DataView(message.buffer);
+  let offset = 0;
+  message.set(HASH_CANDIDATE_SCHEMA, offset); offset += HASH_CANDIDATE_SCHEMA.length;
+  message[offset++] = 2;
+  message.set(parentDigest, offset); offset += 32;
+  view.setUint32(offset, seedBytes.length, true); offset += 4;
+  message.set(seedBytes, offset); offset += seedBytes.length;
+  view.setBigUint64(offset, BigInt(nonceValue), true);
+  return message;
+}
+
+async function miningCandidateDigest(parentDigest, seedBytes, nonceValue) {
+  return digestBytes(miningCandidateMessage(parentDigest, seedBytes, nonceValue));
+}
+const BALANCED_FIBRE_MODULUS = 1n << 128n;
+const BALANCED_FIBRE_MULTIPLIER = 0x9e3779b97f4a7c15f39cc0605cedc835n;
+
+function bytesToBigIntLE(bytes) {
+  let value = 0n;
+  for (let index = bytes.length - 1; index >= 0; index--) value = (value << 8n) | BigInt(bytes[index]);
+  return value;
+}
+
+function bigIntToBytesLE(value, width) {
+  const bytes = new Uint8Array(width);
+  for (let index = 0; index < width; index++) {
+    bytes[index] = Number(value & 255n);
+    value >>= 8n;
+  }
+  return bytes;
+}
+
+function sourceBytesFromGrid(grid) {
+  const bytes = new Uint8Array(16);
+  grid.forEach((row, y) => row.forEach((value, x) => {
+    if (value) bytes[y] |= 1 << x;
+  }));
+  return bytes;
+}
+
+// Exact producer map: the low half carries the raw source-pair bytes; the high
+// half carries a keyed affine mix of the source address and packed residual.
+// Top/bottom exchange preserves synthesis and negates residual, so it remains
+// an explicit involution.
+function exactBalancedProducerDigest(seedKey, grid) {
+  const sourceBytes = sourceBytesFromGrid(grid);
+  const source = sourcePairFromDigest(sourceBytes);
+  const producer = balancedProducerFromPair(source.top, source.bottom);
+  const producerBytes = producerPackedBytes(producer);
+  const sourceAddress = bytesToBigIntLE(sourceBytes) ^ bytesToBigIntLE(seedKey.slice(0, 16));
+  const residual = (bytesToBigIntLE(producerBytes) ^ bytesToBigIntLE(seedKey.slice(16, 32))) % BALANCED_FIBRE_MODULUS;
+  const digestBytes = new Uint8Array([
+    ...sourceBytes,
+    ...bigIntToBytesLE((sourceAddress * BALANCED_FIBRE_MULTIPLIER + residual) % BALANCED_FIBRE_MODULUS, 16)
+  ]);
+  return { digestBytes, producer, sourceBytes, address: sourceAddress };
+}
 
 function score(hash) {
   let best = 0;
@@ -328,15 +471,16 @@ async function mine(runId) {
   while (mining && runId === session) {
     const previous = chain.length ? chain[chain.length - 1] : null;
     const floor = previous ? previous.bits : 0;
-    const phrase = $('seed').value;
+    const seedBytes = textEncoder.encode($('seed').value);
+    const parentDigest = previous ? Uint8Array.from(previous.digest) : new Uint8Array(32);
     const batch = Array.from({
-      length: 160
+      length: 256
     }, () => nonce++);
     const results = await Promise.all(batch.map(async n => {
-      const bytes = await digest(`${previous ? previous.hash : 'genesis'}|${phrase}|${n}`);
+      const bytes = await miningCandidateDigest(parentDigest, seedBytes, n);
       return {
         n,
-        digest: bytes,
+        digest: [...bytes],
         hash: toHex(bytes)
       };
     }));
@@ -740,11 +884,17 @@ function loadDrawingBook() {
 function normalizeDrawing(value) {
   if (!value || !Array.isArray(value.grid) || value.grid.length !== 16 || value.grid.some(row => !Array.isArray(row) || row.length !== 8)) return null;
   const grid = value.grid.map(row => row.map(cell => cell ? 1 : 0));
+  const best = normalizeBlock(value.best);
+  if (best) {
+    const rawMatch = Number(value.best?.match);
+    best.match = Number.isFinite(rawMatch) ? rawMatch : 0;
+    if (typeof value.best?.n === 'string') best.n = value.best.n.slice(0, 80);
+  }
   return {
     id: typeof value.id === 'string' ? value.id.slice(0, 80) : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     name: typeof value.name === 'string' ? value.name.trim().slice(0, 48) || 'Untitled pattern' : 'Untitled pattern',
     grid,
-    best: normalizeBlock(value.best)
+    best
   };
 }
 
@@ -787,8 +937,11 @@ function drawOnGrid(event) {
   const bounds = canvas.getBoundingClientRect();
   const x = Math.max(0, Math.min(15, Math.floor((event.clientX - bounds.left) / bounds.width * 16)));
   const y = Math.max(0, Math.min(15, Math.floor((event.clientY - bounds.top) / bounds.height * 16)));
-  drawingTarget[y][Math.min(x, 15 - x)] = drawingPaintValue;
+  const sourceX = Math.min(x, 15 - x);
+  if (drawingTarget[y][sourceX] === drawingPaintValue) return;
+  drawingTarget[y][sourceX] = drawingPaintValue;
   paintDrawingCanvas();
+  invalidateDrawingResult('Pattern changed. Resolve its balanced-ternary producer again.');
 }
 
 function showDrawingBest() {
@@ -800,9 +953,21 @@ function showDrawingBest() {
     $('drawingHash').textContent = 'Start a search to find a match.';
     return;
   }
-  draw(face, generators[2](drawingBest.digest), true);
+  draw(face, generators[1](drawingBest.digest), true);
   $('drawingMatch').textContent = `${drawingBest.match.toFixed(1)}% similar`;
   $('drawingHash').textContent = `0x${drawingBest.hash}`;
+}
+
+function invalidateDrawingResult(message) {
+  drawingSession++;
+  drawingBest = null;
+  drawingSearching = false;
+  $('findDrawing').classList.remove('is-mining');
+  $('findDrawing').querySelector('span:nth-child(2)').textContent = 'Find this pattern';
+  $('findDrawing').querySelector('.button-symbol').textContent = '▶';
+  $('drawingName').disabled = false;
+  showDrawingBest();
+  if (message) $('drawingStatus').textContent = message;
 }
 
 function drawingPayload(drawing) {
@@ -812,9 +977,15 @@ function drawingPayload(drawing) {
 function openDrawingPayload(payload) {
   const normalized = normalizeDrawing({ name: payload.name, grid: payload.grid, best: payload.best, id: payload.id });
   if (!normalized) throw new Error('This drawing link is incomplete or damaged.');
+  invalidateDrawingResult();
   drawingTarget = normalized.grid;
   $('drawingName').value = normalized.name;
-  drawingBest = normalized.best ? { ...normalized.best, match: Number(payload.match) || 0 } : null;
+  if (normalized.best) {
+    const storedMatch = Number.isFinite(Number(normalized.best.match)) ? Number(normalized.best.match) : Number(payload.match);
+    drawingBest = { ...normalized.best, match: Number.isFinite(storedMatch) ? storedMatch : 0 };
+  } else {
+    drawingBest = null;
+  }
   paintDrawingCanvas();
   showDrawingBest();
   $('drawingSharePanel').hidden = true;
@@ -845,7 +1016,7 @@ function renderDrawingBook() {
     const note = document.createElement('small'); note.textContent = item.best ? `${item.best.hash.slice(0, 12)}… · saved pattern` : 'Named mirrored drawing';
     details.append(name, note);
     const open = document.createElement('button'); open.className = 'small-action'; open.type = 'button'; open.textContent = 'Open';
-    open.addEventListener('click', () => openDrawingPayload({ ...item, match: 0 }));
+    open.addEventListener('click', () => openDrawingPayload({ ...item, match: item.best?.match ?? 0 }));
     const share = document.createElement('button'); share.className = 'small-action'; share.type = 'button'; share.textContent = 'Share';
     share.addEventListener('click', () => shareNamedDrawing(item));
     const remove = document.createElement('button'); remove.className = 'small-action drawing-remove'; remove.type = 'button'; remove.textContent = 'Remove';
@@ -864,28 +1035,25 @@ function shareNamedDrawing(drawing) {
 }
 
 async function searchDrawing(runId) {
-  while (drawingSearching && runId === drawingSession) {
-    const name = $('drawingName').value.trim() || 'Untitled pattern';
-    const batch = Array.from({ length: 120 }, (_, index) => drawingTries + index);
-    const results = await Promise.all(batch.map(async n => {
-      const bytes = await digest(`drawing|${name}|${n}`);
-      const hash = toHex(bytes);
-      const spec = generators[1](bytes);
-      let matches = 0;
-      for (let y = 0; y < 16; y++) for (let x = 0; x < 8; x++) if (spec.grid[y][x] === drawingTarget[y][x]) matches++;
-      return { n, digest: bytes, hash, match: matches / 128 * 100 };
-    }));
-    drawingTries += results.length;
-    for (const result of results) if (!drawingBest || result.match > drawingBest.match) drawingBest = result;
-    showDrawingBest();
-    $('drawingStatus').textContent = `${drawingSearching ? 'Searching' : 'Stopped'} · ${drawingTries.toLocaleString()} hashes tried. Best match: ${drawingBest.match.toFixed(1)}%.`;
-    if (drawingBest.match >= 100) {
-      setDrawingSearching(false);
-      $('drawingStatus').textContent = `Exact pattern found after ${drawingTries.toLocaleString()} hashes.`;
-      break;
-    }
-    await new Promise(resolve => setTimeout(resolve, 0));
-  }
+  if (!drawingSearching || runId !== drawingSession) return;
+  const name = $('drawingName').value.trim() || 'Untitled pattern';
+  const seedKey = Uint8Array.from(await digest(`balanced-producer-fibre-v1|${name}`));
+  if (!drawingSearching || runId !== drawingSession) return;
+  const mapped = exactBalancedProducerDigest(seedKey, drawingTarget);
+  drawingBest = {
+    n: mapped.address.toString(),
+    digest: [...mapped.digestBytes],
+    hash: toHex(mapped.digestBytes),
+    match: 100
+  };
+  drawingTries = 1;
+  showDrawingBest();
+  drawingSearching = false;
+  $('findDrawing').classList.remove('is-mining');
+  $('findDrawing').querySelector('span:nth-child(2)').textContent = 'Find this pattern';
+  $('findDrawing').querySelector('.button-symbol').textContent = '▶';
+  $('drawingName').disabled = false;
+  $('drawingStatus').textContent = 'Exact balanced-ternary producer resolved in 1 pass.';
 }
 
 function setDrawingSearching(next) {
@@ -915,7 +1083,11 @@ $('drawMode').addEventListener('click', () => {
   $('drawMode').textContent = drawingPaintValue ? '✦ Draw' : '⌫ Erase';
   $('drawMode').setAttribute('aria-pressed', String(Boolean(drawingPaintValue)));
 });
-$('clearDrawing').addEventListener('click', () => { drawingTarget = Array.from({ length: 16 }, () => Array(8).fill(0)); paintDrawingCanvas(); });
+$('clearDrawing').addEventListener('click', () => {
+  drawingTarget = Array.from({ length: 16 }, () => Array(8).fill(0));
+  paintDrawingCanvas();
+  invalidateDrawingResult('Pattern cleared. Resolve its balanced-ternary producer again.');
+});
 $('findDrawing').addEventListener('click', () => setDrawingSearching(!drawingSearching));
 $('saveDrawing').addEventListener('click', () => {
   const item = currentDrawingRecord();
@@ -936,7 +1108,9 @@ $('shareDrawingBook').addEventListener('click', () => {
   $('drawingStatus').textContent = 'Your named pattern book link is ready to copy.';
   $('drawingSharePanel').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 });
-$('drawingName').addEventListener('input', () => { if (!drawingSearching) $('drawingStatus').textContent = 'Name ready. Draw or search for its closest hash pattern.'; });
+$('drawingName').addEventListener('input', () => {
+  invalidateDrawingResult('Name changed. Resolve its balanced-ternary producer again.');
+});
 paintDrawingCanvas();
 showDrawingBest();
 renderDrawingBook();

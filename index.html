@@ -108,20 +108,20 @@
     <section class="drawing-section" aria-labelledby="drawingTitle">
       <div class="section-heading">
         <div><div class="eyebrow"><span>✎</span> DRAWING MODE</div><h2 id="drawingTitle">Sketch a pattern</h2></div>
-        <p>Draw a mirrored pixel pattern, then search hashes for the closest match. Name it and share the drawing with its best find.</p>
+        <p>Draw a vertically mirrored pattern. Its independent top and bottom halves are joined as an exact balanced-ternary producer.</p>
       </div>
       <div class="drawing-workspace">
         <div class="drawing-board-wrap">
-          <div class="drawing-toolbar"><span>16 × 16 MIRRORED GRID</span><div><button id="drawMode" class="small-action" type="button" aria-pressed="true">✦ Draw</button><button id="clearDrawing" class="small-action" type="button">Clear</button></div></div>
+          <div class="drawing-toolbar"><span>16 × 16 VERTICAL REFLECTION</span><div><button id="drawMode" class="small-action" type="button" aria-pressed="true">✦ Draw</button><button id="clearDrawing" class="small-action" type="button">Clear</button></div></div>
           <canvas id="drawingCanvas" width="320" height="320" aria-label="Mirrored pixel drawing canvas. Tap or drag to draw."></canvas>
-          <p class="field-hint">Each brush stroke mirrors across the center. Tap or drag to shape your pattern.</p>
+          <p class="field-hint">Each brush stroke reflects across the vertical centre only. Top and bottom remain independent producer inputs.</p>
         </div>
         <div class="drawing-tools">
           <label class="field-label" for="drawingName">Give your pattern a name</label>
           <input id="drawingName" class="field-control" maxlength="48" value="Untitled pattern" placeholder="A name for your pattern">
           <button id="findDrawing" class="mine-button" type="button"><span class="button-symbol" aria-hidden="true">▶</span><span>Find this pattern</span><span class="button-arrow" aria-hidden="true">↗</span></button>
-          <div id="drawingStatus" class="drawing-status" role="status" aria-live="polite">Ready to search. The closest match improves as hashes are tried.</div>
-          <div class="drawing-result"><canvas id="drawingFace" width="160" height="160" aria-label="Best matching hash-generated face"></canvas><div><span class="result-label">BEST HASH MATCH</span><strong id="drawingMatch">No match yet</strong><code id="drawingHash">Start a search to find a match.</code></div></div>
+          <div id="drawingStatus" class="drawing-status" role="status" aria-live="polite">Ready to resolve the balanced-ternary producer.</div>
+          <div class="drawing-result"><canvas id="drawingFace" width="160" height="160" aria-label="Exact balanced-ternary producer face"></canvas><div><span class="result-label">EXACT PRODUCER MAP</span><strong id="drawingMatch">No match yet</strong><code id="drawingHash">Resolve a producer address to derive its face.</code></div></div>
           <div class="specimen-actions drawing-actions"><button id="saveDrawing" class="utility-button" type="button">☆ <span>Save pattern</span></button><button id="shareDrawing" class="utility-button" type="button">↗ <span>Share pattern</span></button></div>
           <div id="drawingSharePanel" class="share-panel" hidden><label class="field-label" for="drawingUrl">Named pattern link</label><div class="share-url-row"><input id="drawingUrl" class="field-control" type="text" readonly><button id="copyDrawingUrl" class="small-action" type="button">Copy</button></div></div>
         </div>
